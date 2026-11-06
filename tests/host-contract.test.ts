@@ -44,13 +44,29 @@ function detached() {
   for (const e of seed()) append(session, e)
   return session
 }
-function meterFixture() {
-  // An isolated in-memory Cordis context. Capture real public registration;
-  // never import private folds or touch the desktop profile.
+/**
+ * DSH 0.2.2 registers the meter's projections from its plugin start rather than
+ * its constructor, so the fixture must run the real lifecycle before a
+ * definition exists. An isolated in-memory Cordis context captures the real
+ * public registration; never import private folds or touch the desktop profile.
+ */
+async function meterFixture() {
   const ctx = new Context()
   const definitions = new Map<string, any>()
-  ctx.provide('sessionProjections', { register: (definition: any) => { definitions.set(definition.key, definition) } })
-  return { meter: new TokenMeter(ctx), definitions }
+  // 0.2.2 returns a handle per registration whose `stateOf` reads the durable
+  // store. These fixtures use detached Sessions with no store behind them, so
+  // there is no projected state; returning undefined makes the meter fold the
+  // log itself, which is the path these contracts assert (and is what the real
+  // service yields for a Session it never observed).
+  ctx.provide('sessionProjections', {
+    register: (definition: any) => {
+      definitions.set(definition.key, definition)
+      return Promise.resolve({ stateOf: () => undefined })
+    },
+  })
+  const fiber = ctx.plugin(TokenMeter)
+  await fiber
+  return { ctx, fiber, meter: ctx.get('tokenMeter') as InstanceType<typeof TokenMeter>, definitions }
 }
 const prune = (tokens: number) => event(5, 'compaction/prune', {
   shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0], shadowedTokenCount: tokens,
@@ -80,8 +96,8 @@ describe('pinned real host v4 idle rollback contracts', () => {
       .not.toBeNull()
   })
 
-  it('restores idle prune plus user replacement without compaction/start or turn/step', () => {
-    const { meter } = meterFixture()
+  it('restores idle prune plus user replacement without compaction/start or turn/step', async () => {
+    const { meter } = await meterFixture()
     const tokens = meter.measure(detached()).nodes[0].heuristicTokens
     const events = [...seed(), prune(tokens), userMarker(6)]
     for (const e of events) expect(() => codec.encodeEvent(e)).not.toThrow()
@@ -91,8 +107,8 @@ describe('pinned real host v4 idle rollback contracts', () => {
     })
   })
 
-  it('measurement shrinks either way but projected pressure needs adjacent heuristic pricing', () => {
-    const { meter, definitions } = meterFixture()
+  it('measurement shrinks either way but projected pressure needs adjacent heuristic pricing', async () => {
+    const { meter, definitions } = await meterFixture()
     const unpriced = detached()
     const priced = detached()
     const shadowed = meter.measure(unpriced).nodes[0].heuristicTokens
@@ -121,14 +137,14 @@ describe('pinned real host v4 idle rollback contracts', () => {
       .toEqual({ systemTokens: 0, toolsTokens: 0, messageTokens: markerTokens })
   })
 
-  it('uses exact first/last surface identities even when endpoints are numerically inverted', () => {
+  it('uses exact first/last surface identities even when endpoints are numerically inverted', async () => {
     const second = event(5, 'user/message', message('second', 'user', 'second original'), { surfaceOp: 'append' })
     const firstReplacement = userMarker(6)
     const events = [...seed(), second, firstReplacement]
     const session = detached()
     append(session, second)
     append(session, firstReplacement)
-    const { meter } = meterFixture()
+    const { meter } = await meterFixture()
     const nodes = meter.measure(session).nodes
     expect(nodes.map((node: any) => node.seq)).toEqual([6, 5])
     const claim = event(7, 'compaction/prune', {
@@ -143,8 +159,8 @@ describe('pinned real host v4 idle rollback contracts', () => {
       .toThrow(/exact current surface span/)
   })
 
-  it('expires claims across unrelated events and rejects mismatched replacement spans', () => {
-    const { definitions } = meterFixture()
+  it('expires claims across unrelated events and rejects mismatched replacement spans', async () => {
+    const { definitions } = await meterFixture()
     const pressure = definitions.get('contextPressure')
     const anchor = pressure.stateSchema.parse({ surfaceTokens: 100, pressureTokens: 1000, sampledSurfaceTokens: 100 })
     const armed = pressure.apply(anchor, prune(100))

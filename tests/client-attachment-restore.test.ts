@@ -52,6 +52,9 @@ describe('ordinary attachment restoration', () => {
     expect(m.execute).toHaveBeenCalledWith('session', '/rollback --internal file 7 file-id', [])
     expect(m.imageUrl).not.toHaveBeenCalled()
     expect(m.createDrafts).toHaveBeenCalledOnce()
+    // DSH 0.2.2's required third argument: restored drafts decline eager image
+    // upload, so image bytes travel with the prompt as before.
+    expect(m.createDrafts).toHaveBeenCalledWith('session', [expect.any(File)], false)
     const draft = result.descriptors[0]
     expect(draft.file.name).toBe('host.txt'); expect(draft.file.type).toBe('application/octet-stream')
     expect(await draft.file.text()).toBe('abc'); expect(result.ids).toEqual(['draft-id'])

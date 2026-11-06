@@ -15,8 +15,8 @@
  * absence is gone:
  *
  *   - the DSH packages this plugin touches are installed as devDependencies,
- *     pinned to `0.2.1-rc.5` — the current adaptation target — with Cordis at
- *     `4.0.5`. Exact versions make the API checked here reproducible; the retired
+ *     pinned to `0.2.2-rc.1` — the current adaptation target — with Cordis at
+ *     `4.1.0`. Exact versions make the API checked here reproducible; the retired
  *     invariant service is not a dependency. The working-directory service is
  *     loaded for typing optional access, preserving the older-host fallback.
  *   - `src/dsh-types.ts` loads those packages' `Context` augmentations. Installing

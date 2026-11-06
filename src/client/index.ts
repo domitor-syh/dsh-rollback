@@ -306,7 +306,11 @@ async function restoreDraftAttachments(
         }
         if (!current()) break
         stage = 'createDrafts'
-        const drafts = conversation.createDrafts(sessionId, [file])
+        // DSH 0.2.2 requires whether the Session accepts image uploads. A restored
+        // draft is re-sent by the user, so declining the eager upload keeps image
+        // bytes travelling with the prompt — the pre-0.2.2 behaviour, valid for
+        // every Session kind including a subagent continuation that accepts none.
+        const drafts = conversation.createDrafts(sessionId, [file], false)
         stage = 'create-result'
         const id = drafts?.[0]?.id
         if (typeof id === 'string' && id !== '') {

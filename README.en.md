@@ -36,9 +36,9 @@ dsh plugin --profile desktop add @domitor-syh/dsh-rollback
 
 After installing: restart `dsh web` and refresh the page on the web side, restart the desktop app on the desktop side. When running DSH from source, prefix the commands with `pnpm`.
 
-The current target is **DSH 0.2.1-rc.5**. That version changes no host API this plugin uses; its changes concentrate on thinking-block rendering, view-tab tooltips, and ACP log output, so no plugin code change is needed. The declared compatibility range remains `>=0.1.5-rc.2 <0.2.0-0 || >=0.2.0-rc.2 <0.3.0-0` (already covering `0.2.1-rc.5`); older versions have not been revalidated for this adaptation.
+The current target is **DSH 0.2.2-rc.1**. That version moves the tool dispatch pipeline into a ToolExecutor plugin, raises Cordis to 4.1.0, and adds a required parameter to the session draft API; the plugin follows it in 0.5.2, while the `tools/*` events it observes and the rollback behaviour are unchanged. The declared compatibility range remains `>=0.1.5-rc.2 <0.2.0-0 || >=0.2.0-rc.2 <0.3.0-0` (already covering `0.2.2-rc.1`); older versions have not been revalidated for this adaptation.
 
-0.5.1 fixes relative file paths capturing a same-named file in the original directory after the session working directory changes. Rollback continues to use the target path recorded when the file was changed.
+0.5.2 tracks DSH 0.2.2-rc.1 and Cordis 4.1.0; attachments restored by rollback decline eager image upload, matching 0.5.1 behaviour. 0.5.1 fixes relative file paths capturing a same-named file in the original directory after the session working directory changes; rollback continues to use the target path recorded when the file was changed.
 
 ## Usage
 

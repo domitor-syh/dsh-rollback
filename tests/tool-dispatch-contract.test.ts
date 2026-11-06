@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolExecutionInput, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import * as nativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -45,6 +46,11 @@ function runtime() {
   contexts.push(ctx)
   new SystemPrompt(ctx, {})
   new ToolRuntime(ctx)
+  // DSH 0.2.2 moved dispatch out of the registry into a ToolExecutor plugin. The
+  // native executor is the one the desktop composition loads; its own `apply` is
+  // the registration the host performs, called here on an already-composed
+  // context the same way the pinned services above are constructed.
+  nativeExecutor.apply(ctx)
   return ctx
 }
 
@@ -56,6 +62,23 @@ function input(name: string, arguments_: unknown = {}, agent?: ToolExecutionInpu
     signal: new AbortController().signal,
     ...(agent === undefined ? {} : { agent }),
   }
+}
+
+/**
+ * DSH 0.2.2 dispatches a complete model batch and correlates each settled outcome
+ * by call id, so one call is a batch of one. Returning that single result keeps
+ * every plugin assertion about `isError`/`error`/`content` meaningful, and the
+ * raw `arguments` string is how the model actually supplies them.
+ */
+async function dispatch(ctx: Context, call: ToolExecutionInput): Promise<ToolExecutionResult> {
+  const batch = await ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: call.callId, name: call.name, arguments: JSON.stringify(call.arguments ?? {}) }],
+    signal: call.signal,
+    ...(call.agent === undefined ? {} : { agent: call.agent }),
+  })
+  const settled = batch.results[0]
+  if (settled === undefined) throw new Error('tool batch settled without a result')
+  return settled.result
 }
 
 describe('pinned real Cordis tools dispatch contract', () => {
@@ -102,7 +125,7 @@ describe('pinned real Cordis tools dispatch contract', () => {
       return undefined
     })
 
-    const result = await ctx.tools.execute(input('contract_probe'))
+    const result = await dispatch(ctx, input('contract_probe'))
     order.push('caller:resolved')
     const status = outcome === 'success' ? 'success' : 'error'
     expect(order).toEqual([
@@ -231,13 +254,13 @@ describe('session working-directory compatibility', () => {
     const target = h.paths[0]!
     startFileTurn(h)
     const mismatched = registerDirectoryTool(h, 'write', h.paths[1]!)
-    await h.ctx.tools.execute(input('write', { file_path: target }, h.agent))
+    await dispatch(h.ctx, input('write', { file_path: target }, h.agent))
     mismatched()
     const restore = registerDirectoryTool(h, 'write', undefined, 'previous-after')
-    await h.ctx.tools.execute({ ...input('write', { file_path: target }, h.agent), callId: 'same-turn-restore' as ToolExecutionInput['callId'] })
+    await dispatch(h.ctx, { ...input('write', { file_path: target }, h.agent), callId: 'same-turn-restore' as ToolExecutionInput['callId'] })
     restore()
     registerDirectoryTool(h, 'write', undefined, 'previous-after')
-    await h.ctx.tools.execute({ ...input('write', { file_path: target }, h.agent), callId: 'same-turn-noop' as ToolExecutionInput['callId'] })
+    await dispatch(h.ctx, { ...input('write', { file_path: target }, h.agent), callId: 'same-turn-noop' as ToolExecutionInput['callId'] })
     // Even an independent legacy roundtrip cannot establish this failed call's basis.
     appendCheckpoint({ sessionId: String(h.session.id), turn: 2, path: h.paths[1]!, operation: 'update', before: 'previous-after', after: 'middle' })
     appendCheckpoint({ sessionId: String(h.session.id), turn: 2, path: h.paths[1]!, operation: 'update', before: 'middle', after: 'previous-after' })
@@ -260,7 +283,7 @@ describe('session working-directory compatibility', () => {
       startFileTurn(h, 3)
       return { kind: 'accept', value: { ...(result.value as Record<string, string>), path: h.paths[1]! } }
     })
-    expect((await h.ctx.tools.execute(input('write', { file_path: target }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('write', { file_path: target }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 3, reason: { kind: 'completed' } })
     expect(loadRecoveryGaps(String(h.session.id))).toEqual([expect.objectContaining({ turn: 2, stage: 'result' })])
     expect((await h.rollback.preview(h.session, 3)).restored).toEqual([])
@@ -297,7 +320,7 @@ describe('session working-directory compatibility', () => {
     const target = h.paths[0]!
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
-    await h.ctx.tools.execute(input('write', { file_path: target }, h.agent))
+    await dispatch(h.ctx, input('write', { file_path: target }, h.agent))
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     const surface = [...h.session.surface.nodes]
     const write = h.ctx.fs.writeText.bind(h.ctx.fs)
@@ -333,7 +356,7 @@ describe('session working-directory compatibility', () => {
     h.ctx.on('tools/post-execute', async () => ({
       kind: 'accept', value: { path: h.paths[1]!, before: 'wrong-basis', after: 'partial' },
     }))
-    const result = await h.ctx.tools.execute(input('write', { file_path: target }, h.agent))
+    const result = await dispatch(h.ctx, input('write', { file_path: target }, h.agent))
     expect(result).toMatchObject({ isError: true, error: { message: expect.stringContaining('cannot replace the value of a failed result') } })
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect(loadCheckpoints(String(h.session.id)).get(2)?.get(target)).toMatchObject({ before: 'previous-after', after: 'partial' })
@@ -349,7 +372,7 @@ describe('session working-directory compatibility', () => {
     mkdirSync(gapFile, { recursive: true })
     startFileTurn(h)
     registerDirectoryTool(h, 'write', h.paths[1]!)
-    expect((await h.ctx.tools.execute(input('write', { file_path: h.paths[0]! }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('write', { file_path: h.paths[0]! }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     startFileTurn(h, 3)
     h.publish('turn/end', { turn: 3, reason: { kind: 'completed' } })
@@ -383,7 +406,7 @@ describe('session working-directory compatibility', () => {
       output: { schema: { type: 'null' }, render: () => [] },
       execute: async () => { h.cd('sub'); h.setFile(h.paths[0]!, 'external-edit'); return null },
     })
-    expect((await h.ctx.tools.execute(input('working_directory', {}, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('working_directory', {}, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect(capture).not.toHaveBeenCalled()
     expect(finish).not.toHaveBeenCalled()
@@ -401,7 +424,7 @@ describe('session working-directory compatibility', () => {
     h.cd('sub')
     startFileTurn(h)
     registerDirectoryTool(h, name)
-    expect((await h.ctx.tools.execute(input(name, { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input(name, { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
     expect(h.workingDirectory.ensure).toHaveBeenCalledWith(h.agent, expect.any(AbortSignal))
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect(loadCheckpoints(String(h.session.id)).get(2)?.get(target)).toMatchObject({ before: 'sub-before', after: 'model-change' })
@@ -426,7 +449,7 @@ describe('session working-directory compatibility', () => {
     h.cd('sub')
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
-    expect((await h.ctx.tools.execute(input('write', { file_path: 'new.txt' }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('write', { file_path: 'new.txt' }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect((await h.rollback.preview(h.session, 2)).restored).toEqual([
       expect.objectContaining({ path: target, action: 'delete' }),
@@ -441,7 +464,7 @@ describe('session working-directory compatibility', () => {
     const target = h.paths[0]!
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
-    expect((await h.ctx.tools.execute(input('write', { file_path: basename(target) }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('write', { file_path: basename(target) }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect((await h.rollback.preview(h.session, 2)).restored).toEqual([
       expect.objectContaining({ path: target, content: 'previous-after' }),
@@ -456,7 +479,7 @@ describe('session working-directory compatibility', () => {
     h.cd('sub')
     startFileTurn(h)
     registerDirectoryTool(h, 'edit')
-    expect((await h.ctx.tools.execute(input('edit', { file_path: target }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('edit', { file_path: target }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     await h.rollback.execute(h.session, 2)
     expect(readFileSync(target, 'utf8')).toBe('previous-after')
@@ -470,7 +493,7 @@ describe('session working-directory compatibility', () => {
     h.cd('alias')
     startFileTurn(h)
     registerDirectoryTool(h, name)
-    expect((await h.ctx.tools.execute(input(name, { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input(name, { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect(loadCheckpoints(String(h.session.id)).get(2)?.has(alias)).not.toBe(true)
     expect((await h.rollback.preview(h.session, 2)).restored).toEqual([
@@ -494,7 +517,7 @@ describe('session working-directory compatibility', () => {
       return decision
     }, { prepend: true })
     registerDirectoryTool(h, 'write')
-    expect((await h.ctx.tools.execute(input('write', { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('write', { file_path: 'same.txt' }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     await h.rollback.execute(h.session, 2)
     expect(readFileSync(target, 'utf8')).toBe('second-before')
@@ -514,7 +537,7 @@ describe('session working-directory compatibility', () => {
       if (phase === 'post-block') return { kind: 'block', feedback: [{ type: 'text', text: 'late-hook-block' }] }
       return { kind: 'accept', value: { ...(result.value as Record<string, string>), path: phase === 'post-corrected' ? target : unrelated } }
     })
-    const result = await h.ctx.tools.execute(call)
+    const result = await dispatch(h.ctx, call)
     expect(result.isError).toBe(phase === 'post-error' || phase === 'post-block')
     if (phase === 'post-error') expect(result).toMatchObject({ error: { message: 'late-hook-failure' } })
     h.session.append('tool/result', { turn: 2, message: { source: { callId: call.callId }, isError: result.isError },
@@ -545,7 +568,7 @@ describe('session working-directory compatibility', () => {
     registerDirectoryTool(h, 'write', undefined, 'later-change')
     const later = { ...input('write', { file_path: target }, h.agent), callId: 'later-write' as ToolExecutionInput['callId'] }
     h.session.append('tool/call', { turn: 3, callId: later.callId, name: 'write', arguments: JSON.stringify(later.arguments) } as never)
-    expect((await h.ctx.tools.execute(later)).isError).toBe(false)
+    expect((await dispatch(h.ctx, later)).isError).toBe(false)
     h.session.append('tool/result', { turn: 3, message: { source: { callId: later.callId } } } as never, { surfaceOp: 'append' })
     h.publish('turn/end', { turn: 3, reason: { kind: 'completed' } })
     const expected = [expect.objectContaining({ path: target, content: 'model-change', action: 'restore' })]
@@ -614,7 +637,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       return undefined
     })
 
-    const result = await h.ctx.tools.execute(input('write', { file_path: target }, h.agent))
+    const result = await dispatch(h.ctx, input('write', { file_path: target }, h.agent))
     expect(atResult).toMatchObject({
       isError: false, scans: 0,
       checkpoint: { before: 'user-edited-basis', after: 'model-direct' },
@@ -656,7 +679,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       return next()
     })
     const args = name === 'write' ? { file_path: target } : { command: 'str_replace', path: target }
-    expect((await h.ctx.tools.execute(input(name, args, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input(name, args, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 3, reason: { kind: 'completed' } })
     expect(loadCheckpoints(String(h.session.id)).get(2)?.get(target)).toMatchObject({ before: 'dispatch-basis', after: 'tool-after' })
     expect(loadCheckpoints(String(h.session.id)).get(3)?.has(target)).not.toBe(true)
@@ -686,7 +709,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       h.setFile(unrelated, 'unrelated-external')
       return next()
     })
-    expect((await h.ctx.tools.execute(input('str_replace_editor', { command: 'str_replace', path: target }, h.agent))).isError).toBe(false)
+    expect((await dispatch(h.ctx, input('str_replace_editor', { command: 'str_replace', path: target }, h.agent))).isError).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     const preview = await h.rollback.preview(h.session, 2)
     const record = loadCheckpoints(String(h.session.id)).get(2)?.get(target)
@@ -795,7 +818,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       return undefined
     })
 
-    await expect(h.ctx.tools.execute(input('write', { file_path: target }, h.agent)))
+    await expect(dispatch(h.ctx, input('write', { file_path: target }, h.agent)))
       .resolves.toMatchObject({ isError: true, error: { message: 'partial-write-failed' } })
     expect(atResult).toMatchObject({
       isError: true, scans: 0,
@@ -815,7 +838,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
       output: { schema: { type: 'null' }, render: () => [] }, execute: async () => null })
     h.ctx.on('tools/post-execute', async () => { throw new Error('post-no-op-error') })
-    await expect(h.ctx.tools.execute(input('edit', { file_path: target }, h.agent))).resolves.toMatchObject({ isError: true })
+    await expect(dispatch(h.ctx, input('edit', { file_path: target }, h.agent))).resolves.toMatchObject({ isError: true })
     expect(loadCheckpoints(String(h.session.id)).has(2)).toBe(false)
     h.publish('turn/end', { turn: 2, reason: { kind: 'completed' } })
     await expect(h.rollback.preview(h.session, 2)).rejects.toThrow('范围')
@@ -841,7 +864,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
       controller.abort()
       return next()
     })
-    const result = await h.ctx.tools.execute({ ...input('write', { file_path: target }, h.agent), signal: controller.signal })
+    const result = await dispatch(h.ctx, { ...input('write', { file_path: target }, h.agent), signal: controller.signal })
     expect(result.isError).toBe(true)
     expect(loadCheckpoints(String(h.session.id)).get(2)?.get(target)).toMatchObject({ operation: 'update', before: 'live-basis', after: 'committed' })
     expect(loadCheckpoints(String(h.session.id)).get(2)?.has(unrelated)).toBe(false)
