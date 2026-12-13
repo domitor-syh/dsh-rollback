@@ -1,7 +1,9 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import { KNOWN_SESSION_EVENT_TYPES, Session, deriveEventMessage } from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES, deriveEventMessage } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { MemorySessionDataService, createDetachedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { describe, expect, it } from 'vitest'
 
 // Resolve public exports through the pinned Session package, without new deps.
@@ -39,8 +41,12 @@ function append(session: Session, e: FixtureEvent) {
     ...(e.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: e.sourceEventSeqs }),
   } as any)
 }
-function detached() {
-  const session = Session.create('host-contract-fixture' as any)
+// DSH 0.3.0 constructs Sessions from Session data, so the fixture mounts the
+// testkit's in-memory provider and returns a detached, writable Session.
+async function detached() {
+  const ctx = new Context()
+  new MemorySessionDataService(ctx)
+  const session = await createDetachedSession(ctx, { id: 'host-contract-fixture' as Session['id'] })
   for (const e of seed()) append(session, e)
   return session
 }
@@ -83,8 +89,8 @@ describe('pinned real host v4 idle rollback contracts', () => {
     expect(() => restore(artifact([...seed(), userMarker()]), KNOWN_SESSION_EVENT_TYPES)).not.toThrow()
   })
 
-  it('shows detached append plus silent derivation is not live or restore safety', () => {
-    const session = detached()
+  it('shows detached append plus silent derivation is not live or restore safety', async () => {
+    const session = await detached()
     append(session, idleDeveloper())
     expect(deriveEventMessage(session.snapshotEvents().at(-1)!)).toBeNull()
     expect(() => restore(artifact(session.snapshotEvents() as any), KNOWN_SESSION_EVENT_TYPES))
@@ -98,7 +104,7 @@ describe('pinned real host v4 idle rollback contracts', () => {
 
   it('restores idle prune plus user replacement without compaction/start or turn/step', async () => {
     const { meter } = await meterFixture()
-    const tokens = meter.measure(detached()).nodes[0].heuristicTokens
+    const tokens = meter.measure(await detached()).nodes[0].heuristicTokens
     const events = [...seed(), prune(tokens), userMarker(6)]
     for (const e of events) expect(() => codec.encodeEvent(e)).not.toThrow()
     expect(() => restore(artifact(events), KNOWN_SESSION_EVENT_TYPES)).not.toThrow()
@@ -109,8 +115,8 @@ describe('pinned real host v4 idle rollback contracts', () => {
 
   it('measurement shrinks either way but projected pressure needs adjacent heuristic pricing', async () => {
     const { meter, definitions } = await meterFixture()
-    const unpriced = detached()
-    const priced = detached()
+    const unpriced = await detached()
+    const priced = await detached()
     const shadowed = meter.measure(unpriced).nodes[0].heuristicTokens
     const markerTokens = meter.estimateMessage(userMarker().data)
     expect(shadowed).toBeGreaterThan(markerTokens)
@@ -141,7 +147,7 @@ describe('pinned real host v4 idle rollback contracts', () => {
     const second = event(5, 'user/message', message('second', 'user', 'second original'), { surfaceOp: 'append' })
     const firstReplacement = userMarker(6)
     const events = [...seed(), second, firstReplacement]
-    const session = detached()
+    const session = await detached()
     append(session, second)
     append(session, firstReplacement)
     const { meter } = await meterFixture()

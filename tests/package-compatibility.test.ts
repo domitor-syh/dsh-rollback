@@ -25,7 +25,7 @@ describe('package compatibility admission and legacy companion', () => {
   })
 
   // This checks version admission only, not execution on these historical hosts.
-  it.each(['0.1.5-rc.2', '0.1.5-rc.3', '0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'])(
+  it.each(['0.1.5-rc.2', '0.1.5-rc.3', '0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-rc.1'])(
     'retains declared admission for %s', version => {
       expect(evaluatePluginCompatibility(manifest, {}, version)).toBeUndefined()
       // Older boot code uses the retained DSH peers when engines.dsh is absent.
@@ -34,7 +34,7 @@ describe('package compatibility admission and legacy companion', () => {
     },
   )
 
-  it.each(['0.1.5-rc.1', '0.3.0-rc.1', '1.0.0'])(
+  it.each(['0.1.5-rc.1', '0.3.0-rc.0', '1.0.0'])(
     'rejects out-of-range runtime %s through the supported engine field', version => {
       expect(evaluatePluginCompatibility(manifest, {}, version)).toMatchObject({
         requirements: { 'engines.dsh': manifest.engines.dsh },

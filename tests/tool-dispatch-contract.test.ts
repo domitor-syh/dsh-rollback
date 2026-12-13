@@ -1,9 +1,10 @@
 import type {} from '../src/dsh-types.ts'
 import { Context } from '@deepseek-ai/cordis'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolExecutionInput, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import * as nativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { MemorySessionDataService, createDetachedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -44,13 +45,13 @@ function runtime() {
   // or direct invocation of listeners. No profile, loader, Agent loop, or LLM.
   const ctx = new Context()
   contexts.push(ctx)
-  new SystemPrompt(ctx, {})
+  // DSH 0.3.0 made the system-prompt persona fragments required config.
+  new SystemPrompt(ctx, { personaPrefix: '', personaSuffix: '' } as never)
   new ToolRuntime(ctx)
-  // DSH 0.2.2 moved dispatch out of the registry into a ToolExecutor plugin. The
-  // native executor is the one the desktop composition loads; its own `apply` is
-  // the registration the host performs, called here on an already-composed
-  // context the same way the pinned services above are constructed.
-  nativeExecutor.apply(ctx)
+  // 0.3.0 selects dispatch through a root registry; this is the native root the
+  // desktop composition mounts, applied here on an already-composed context.
+  nativeRegistry.apply(ctx)
+  new MemorySessionDataService(ctx)
   return ctx
 }
 
@@ -146,7 +147,7 @@ describe('pinned real Cordis tools dispatch contract', () => {
   })
 })
 
-function rollbackFixture(withWorkingDirectory = false) {
+async function rollbackFixture(withWorkingDirectory = false) {
   const ctx = runtime()
   const root = mkdtempSync(join(tmpdir(), 'rollback-tool-contract-'))
   temporaryRoots.push(root)
@@ -154,7 +155,9 @@ function rollbackFixture(withWorkingDirectory = false) {
   changedHome = true
   process.env.DSH_HOME = root
 
-  const session = Session.create('tool-dispatch-contract-session' as Session['id'])
+  // 0.3.0 constructs Sessions from Session data; the testkit's detached fixture
+  // keeps the real log, surface validation, and append semantics.
+  const session = await createDetachedSession(ctx, { id: 'tool-dispatch-contract-session' as Session['id'] })
   const paths = [join(root, 'direct.txt'), join(root, 'unrelated.txt')]
   const files = new Map<string, { content: string; version: string }>()
   let revision = 0
@@ -223,7 +226,7 @@ function rollbackFixture(withWorkingDirectory = false) {
     cd: (path: string) => { cwd = resolve(root, path) } }
 }
 
-function startFileTurn(h: ReturnType<typeof rollbackFixture>, turn = 2) {
+function startFileTurn(h: Awaited<ReturnType<typeof rollbackFixture>>, turn = 2) {
   h.publish('turn/start', { turn })
   const message = h.session.append('user/message', {
     id: `cwd-turn-user-${turn}`, role: 'user', source: { kind: 'ui' }, content: [{ type: 'text', text: 'change file' }],
@@ -231,7 +234,7 @@ function startFileTurn(h: ReturnType<typeof rollbackFixture>, turn = 2) {
   h.ctx.emit('session/event', h.session, message)
 }
 
-function registerDirectoryTool(h: ReturnType<typeof rollbackFixture>, name: 'write' | 'edit', reportedPath?: string, after = 'model-change') {
+function registerDirectoryTool(h: Awaited<ReturnType<typeof rollbackFixture>>, name: 'write' | 'edit', reportedPath?: string, after = 'model-change') {
   return h.ctx.tools.register({
     name, description: 'Current-directory file mutation regression',
     parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
@@ -250,7 +253,7 @@ function registerDirectoryTool(h: ReturnType<typeof rollbackFixture>, name: 'wri
 
 describe('session working-directory compatibility', () => {
   it('keeps a gap despite same-turn successful, unchanged and net-zero receipts', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     startFileTurn(h)
     const mismatched = registerDirectoryTool(h, 'write', h.paths[1]!)
@@ -274,7 +277,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('anchors a final-result mismatch to its dispatch turn after a post-hook starts another turn', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
@@ -294,7 +297,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('rechecks a gap added after a successful preview even without a session version change', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const plan = await h.rollback.preview(h.session, 1)
     appendRecoveryGap({ format: 1, sessionId: String(h.session.id), turn: 1, callId: 'late-gap', tool: 'write',
       expectedPath: h.paths[0]!, reportedPath: h.paths[1]!, stage: 'result' })
@@ -306,7 +309,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('keeps a persisted gap when its turn ages out of checkpoint storage', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     appendRecoveryGap({ format: 1, sessionId: String(h.session.id), turn: 1, callId: 'old-gap', tool: 'write',
       expectedPath: h.paths[0]!, reportedPath: h.paths[1]!, stage: 'dispatch' })
     appendCheckpoint({ sessionId: String(h.session.id), turn: 40, path: h.paths[0]!, operation: 'update', before: 'previous-after', after: 'future' })
@@ -316,7 +319,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('stops marker commit when a gap arrives during file restore and lets abort compensate', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
@@ -344,7 +347,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('keeps partial-error recovery when the host rejects a post-hook attempt to replace its value', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     startFileTurn(h)
     h.ctx.tools.register({
@@ -366,7 +369,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('retains strict session failure when the operation gap cannot be persisted', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const gapFile = join(h.root, 'storages', 'dsh-rollback', 'recovery-gaps-v1',
       `s-${Buffer.from(String(h.session.id), 'utf16le').toString('hex')}.json`)
     mkdirSync(gapFile, { recursive: true })
@@ -382,7 +385,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('refuses unreadable gap evidence both live and after restart', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     appendRecoveryGap({ format: 1, sessionId: String(h.session.id), turn: 1, callId: 'corrupt-gap', tool: 'write',
       expectedPath: h.paths[0]!, reportedPath: h.paths[1]!, stage: 'dispatch' })
     const gapFile = join(h.root, 'storages', 'dsh-rollback', 'recovery-gaps-v1',
@@ -396,7 +399,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('does not capture file ownership for working-directory changes', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     startFileTurn(h)
     const capture = vi.spyOn(BoundaryRescan.prototype, 'captureDispatch')
     const finish = vi.spyOn(BoundaryRescan.prototype, 'finishDispatch')
@@ -416,7 +419,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it.each(['write', 'edit'] as const)('restores relative %s in the effective directory without touching its original-root twin', async name => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const original = join(h.root, 'same.txt')
     const target = join(h.root, 'sub', 'same.txt')
     h.setFile(original, 'root-twin')
@@ -442,7 +445,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('deletes only the file created in the effective directory', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const original = join(h.root, 'new.txt')
     const target = join(h.root, 'sub', 'new.txt')
     h.setFile(original, 'root-twin')
@@ -460,7 +463,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('resolves relative targets at the original root when the host has no directory service', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     startFileTurn(h)
     registerDirectoryTool(h, 'write')
@@ -474,7 +477,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('keeps absolute tool paths fixed after changing the effective directory', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     h.cd('sub')
     startFileTurn(h)
@@ -486,7 +489,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it.each(['write', 'edit'] as const)('uses canonical process paths for %s through a provider alias', async name => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     const alias = join(h.root, 'alias', 'same.txt')
     h.alias(alias, target)
@@ -504,7 +507,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it('refreshes the capture if cwd changes between pre-execute and dispatch', async () => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const oldTarget = join(h.root, 'first', 'same.txt')
     const target = join(h.root, 'second', 'same.txt')
     h.setFile(oldTarget, 'first-before')
@@ -525,7 +528,7 @@ describe('session working-directory compatibility', () => {
   })
 
   it.each(['body', 'post-error', 'post-result', 'post-block', 'post-corrected'] as const)('isolates a %s mismatch and permits later-turn rollback before and after restart', async phase => {
-    const h = rollbackFixture(true)
+    const h = await rollbackFixture(true)
     const target = h.paths[0]!
     const unrelated = h.paths[1]!
     startFileTurn(h)
@@ -590,7 +593,7 @@ describe('session working-directory compatibility', () => {
 
 describe('production rollback on the real tools dispatch pipeline', () => {
   it('leaves canonical direct success to tools/result without a pre-result broad scan or unrelated ownership', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const [target, unrelated] = h.paths as [string, string]
     h.setFile(target, 'user-edited-basis')
     h.setFile(unrelated, 'unrelated-user-edit')
@@ -655,7 +658,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it.each(['write', 'str_replace_editor'] as const)('anchors successful %s to its dispatch turn when the turn closes before final result', async name => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.setFile(target, 'dispatch-basis')
     h.publish('turn/start', { turn: 2 })
@@ -692,7 +695,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it.each([false, true])('uses the fallback editor dispatch after-state instead of a post-hook external edit (tool changed: %s)', async changed => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const [target, unrelated] = h.paths as [string, string]
     h.setFile(target, 'editor-basis')
     h.publish('turn/start', { turn: 2 })
@@ -729,7 +732,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it('merges the original turn sidecar before a later start implicitly closes an interrupted turn', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.publish('turn/start', { turn: 2 })
     h.session.append('user/message', { id: 'interrupted-turn-user', role: 'user', source: { kind: 'ui' }, content: [{ type: 'text', text: 'write file' }] } as never, { surfaceOp: 'append' })
@@ -751,7 +754,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it('refuses an interrupted direct call without a final result or exact receipt without writing or truncating', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.publish('turn/start', { turn: 2 })
     h.session.append('user/message', { id: 'missing-result-user', role: 'user', source: { kind: 'ui' }, content: [{ type: 'text', text: 'write file' }] } as never, { surfaceOp: 'append' })
@@ -771,7 +774,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it('does not let legacy shell net-zero receipts cover a missing direct-write receipt on the same path', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.publish('turn/start', { turn: 2 })
     h.session.append('user/message', { id: 'mixed-legacy-user', role: 'user', source: { kind: 'ui' }, content: [{ type: 'text', text: 'change file' }] } as never, { surfaceOp: 'append' })
@@ -797,7 +800,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it('records a partially mutating direct throw at final result without a broad scan', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.setFile(target, 'user-edited-basis')
     h.publish('turn/start', { turn: 2 })
@@ -830,7 +833,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it('does not record a no-op direct target when post-execute fails', async () => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const target = h.paths[0]!
     h.setFile(target, 'external-before')
     h.publish('turn/start', { turn: 2 })
@@ -846,7 +849,7 @@ describe('production rollback on the real tools dispatch pipeline', () => {
   })
 
   it.each(['post-throw', 'post-block', 'late-cancel'] as const)('records committed direct I/O despite %s without owning unrelated edits', async mode => {
-    const h = rollbackFixture()
+    const h = await rollbackFixture()
     const [target, unrelated] = h.paths as [string, string]
     h.setFile(target, 'live-basis')
     h.publish('turn/start', { turn: 2 })
